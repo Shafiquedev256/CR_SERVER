@@ -1,6 +1,7 @@
 # cTrader price server
 
-Streams live prices from the cTrader Open API.
+Streams live prices and candles from the cTrader Open API, only for the pairs in your dashboard.
+Set `DASHBOARD_URL` and `EA_API_KEY` (the EA's key). The pair list is re-read every 60 seconds.
 
 ## Deploy on Northflank
 1. Create a combined service from this repository, build type: Dockerfile.
@@ -12,3 +13,4 @@ Streams live prices from the cTrader Open API.
 - `/health`
 - `/prices`
 - `/prices/EURUSD`
+- `/candles?symbol=EURUSD&tf=H1` (M5, M15, M30, H1, H4, D1)

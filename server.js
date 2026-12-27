@@ -4,25 +4,23 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const WebSocket = require('ws');
+const { fetchPairs, matchSymbols } = require('./pairs');
+const { TIMEFRAMES, toCandle } = require('./candles');
 
 // Only secrets come from environment variables
 const env = (name) => (process.env[name] || '').trim();
 const CLIENT_ID = env('CTRADER_CLIENT_ID');
 const CLIENT_SECRET = env('CTRADER_CLIENT_SECRET');
+const DASHBOARD_URL = env('DASHBOARD_URL');
+const EA_API_KEY = env('EA_API_KEY');
 const tokens = { access: env('CTRADER_ACCESS_TOKEN'), refresh: env('CTRADER_REFRESH_TOKEN') };
 
 const PORT = 8080;
 const TOKEN_FILE = '/data/tokens.json';
 
-const PAIRS = `EURUSD GBPUSD USDJPY USDCHF AUDUSD USDCAD NZDUSD EURGBP EURJPY EURCHF
-EURAUD EURCAD EURNZD GBPJPY GBPCHF GBPAUD GBPCAD GBPNZD AUDJPY AUDCHF AUDCAD AUDNZD
-NZDJPY NZDCHF NZDCAD CADJPY CADCHF CHFJPY XAUUSD BTCUSD USOIL`.split(/\s+/);
-// Brokers name US oil differently
-const ALIASES = { USOIL: ['USOIL', 'XTIUSD', 'WTI', 'SPOTCRUDE', 'USCRUDE', 'CRUDEOIL'] };
-
 const T = {
   ERROR: 50, HEARTBEAT: 51, APP_AUTH: 2100, ACCOUNT_AUTH: 2102, SYMBOLS: 2114,
-  SUBSCRIBE: 2127, SPOT: 2131, OA_ERROR: 2142, TOKEN_INVALID: 2147,
+  SUBSCRIBE: 2127, SPOT: 2131, TRENDBARS: 2137, OA_ERROR: 2142, TOKEN_INVALID: 2147,
   CLIENT_DISCONNECT: 2148, ACCOUNTS: 2149, ACCOUNT_DISCONNECT: 2164, REFRESH: 2173,
 };
 
@@ -32,6 +30,10 @@ let ws = null;
 let ready = false;
 let attempt = 0;
 let lastError = null;
+let wanted = []; // database pairs
+let accountId = null;
+let symbolIds = new Map(); // name -> broker symbol id
+const candleCache = new Map();
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
@@ -79,13 +81,13 @@ function request(payloadType, payload) {
 }
 
 function onSpot(p, names) {
-  const name = names.get(Number(p.symbolId));
-  if (!name) return;
-  const q = prices[name] || (prices[name] = { bid: null, ask: null });
-  // cTrader sends prices as integers in 1/100000; bid or ask may be missing
-  if (Number(p.bid) > 0) q.bid = Number(p.bid) / 100000;
-  if (Number(p.ask) > 0) q.ask = Number(p.ask) / 100000;
-  q.time = new Date().toISOString();
+  for (const name of names.get(Number(p.symbolId)) || []) {
+    const q = prices[name] || (prices[name] = { bid: null, ask: null });
+    // cTrader sends prices as integers in 1/100000; bid or ask may be missing
+    if (Number(p.bid) > 0) q.bid = Number(p.bid) / 100000;
+    if (Number(p.ask) > 0) q.ask = Number(p.ask) / 100000;
+    q.time = new Date().toISOString();
+  }
 }
 
 async function refreshTokens() {
@@ -109,19 +111,35 @@ async function getAccounts() {
   }
 }
 
-function matchSymbols(symbols) {
-  const clean = symbols
-    .filter((s) => s.enabled !== false && s.symbolName)
-    .map((s) => ({ id: Number(s.symbolId), n: s.symbolName.toUpperCase().replace(/[^A-Z0-9]/g, '') }));
-  const names = new Map();
-  for (const pair of PAIRS) {
-    const wanted = ALIASES[pair] || [pair];
-    const hit = clean.find((s) => wanted.includes(s.n))
-      || clean.find((s) => wanted.some((w) => s.n.startsWith(w) && s.n.length - w.length <= 3));
-    if (hit) names.set(hit.id, pair);
-    else log(`Not offered by this broker: ${pair}`);
+// ---- Database pairs ----
+async function syncPairs() {
+  try {
+    const next = await fetchPairs(DASHBOARD_URL, EA_API_KEY);
+    if (next.join() === wanted.join()) return;
+    wanted = next;
+    for (const name of Object.keys(prices)) if (!wanted.includes(name)) delete prices[name];
+    log(`Database pairs: ${wanted.join(' ') || 'none'}`);
+    if (ws) ws.close(); // reconnect to subscribe to the new list
+  } catch (e) {
+    lastError = e.message; // keep streaming the last known list
+    log('Could not load pairs:', e.message);
   }
-  return names;
+}
+
+// ---- Candles ----
+function candles(symbol, tf) {
+  const key = `${symbol}|${tf}`;
+  const cached = candleCache.get(key);
+  if (cached && Date.now() - cached.at < 10000) return cached.data;
+  const { period, window } = TIMEFRAMES[tf];
+  const now = Date.now();
+  const data = request(T.TRENDBARS, {
+    ctidTraderAccountId: accountId, symbolId: symbolIds.get(symbol),
+    period, fromTimestamp: now - window, toTimestamp: now,
+  }).then((r) => (r.trendbar || []).map(toCandle).sort((a, b) => a[0] - b[0]).slice(-600));
+  candleCache.set(key, { at: now, data });
+  data.catch(() => candleCache.delete(key));
+  return data;
 }
 
 // One connection attempt. host is "live" or "demo"
@@ -158,14 +176,19 @@ function connect(host = 'live') {
       const ctidTraderAccountId = Number(account.ctidTraderAccountId);
       await request(T.ACCOUNT_AUTH, { ctidTraderAccountId, accessToken: tokens.access });
       const res = await request(T.SYMBOLS, { ctidTraderAccountId });
-      names = matchSymbols(res.symbol || []);
-      if (!names.size) throw new Error('No matching symbols found');
-      await request(T.SUBSCRIBE, { ctidTraderAccountId, symbolId: [...names.keys()] });
+      const ids = matchSymbols(wanted, res.symbol || []);
+      for (const name of wanted) if (!ids.has(name)) log(`Not offered by this broker: ${name}`);
+      // Two database names can share one broker symbol, so each id maps to a list
+      names = new Map();
+      for (const [name, id] of ids) names.set(id, [...(names.get(id) || []), name]);
+      if (names.size) await request(T.SUBSCRIBE, { ctidTraderAccountId, symbolId: [...names.keys()] });
+      accountId = ctidTraderAccountId;
+      symbolIds = ids;
 
       ready = true;
       attempt = 0;
       lastError = null;
-      log(`Streaming ${names.size} symbols from ${host}`);
+      log(`Streaming ${ids.size} symbols from ${host}`);
     } catch (e) {
       lastError = e.message;
       log('Setup failed:', e.message);
@@ -226,11 +249,22 @@ function json(res, status, body) {
 }
 
 const server = http.createServer((req, res) => {
-  const url = (req.url || '/').split('?')[0];
+  const { pathname: url, searchParams } = new URL(req.url || '/', 'http://localhost');
   if (url === '/' || url === '/health') {
     return json(res, 200, { status: 'up', ctraderConnected: ready, lastError });
   }
   if (url === '/prices') return json(res, 200, { connected: ready, prices });
+  if (url === '/candles') {
+    const symbol = (searchParams.get('symbol') || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const tf = searchParams.get('tf');
+    if (!Object.hasOwn(TIMEFRAMES, tf)) return json(res, 400, { error: 'Unknown timeframe' });
+    if (!ready) return json(res, 503, { error: 'cTrader is not connected' });
+    if (!symbolIds.has(symbol)) return json(res, 404, { error: 'Pair is not in the database or not offered' });
+    return candles(symbol, tf).then(
+      (list) => json(res, 200, { symbol, tf, candles: list }),
+      (e) => json(res, 502, { error: e.message }),
+    );
+  }
   if (url.startsWith('/prices/')) {
     const q = prices[url.slice(8).toUpperCase()];
     return q ? json(res, 200, { connected: ready, ...q }) : json(res, 404, { error: 'No price' });
@@ -238,13 +272,15 @@ const server = http.createServer((req, res) => {
   return json(res, 404, { error: 'Not found' });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, '0.0.0.0', async () => {
   log(`Listening on ${PORT}`);
-  if (!CLIENT_ID || !CLIENT_SECRET || !tokens.access) {
-    lastError = 'Missing CTRADER_CLIENT_ID, CTRADER_CLIENT_SECRET or CTRADER_ACCESS_TOKEN';
+  if (!CLIENT_ID || !CLIENT_SECRET || !tokens.access || !DASHBOARD_URL || !EA_API_KEY) {
+    lastError = 'Missing a required variable, see .env.example';
     return log(lastError);
   }
   loadTokens();
+  await syncPairs();
+  setInterval(syncPairs, 60000);
   connect();
 });
 
